@@ -130,6 +130,7 @@ metadata {
         command "closeConnection"        
         command "callService", [[name:"entity", type:"STRING", description:"domain.entity"],[name:"service", type:"STRING"],[name:"data", type:"STRING", description:"key:value,key:value... etc"]]
         //command "createChild", [[name:"deviceType", type:"STRING"],[name:"entity", type:"STRING"],[name:"friendly", type:"STRING"],[name:"namespace", type:"STRING"]]
+		command "updateAllDevices"
 
         attribute "Connection", "string"
 		attribute "healthStatus", "enum", ["offline", "online"]
@@ -143,6 +144,7 @@ metadata {
         input ("hsHandling", "enum", title: "Handling of unknown state", options: ["Ignore", "Offline", "As is"], defaultValue: "Ignore")
         input ("logEnable", "bool", title: "Enable debug logging", defaultValue: true)
         input ("txtEnable", "bool", title: "Enable description text logging", defaultValue: true)
+        input ("updateEnable", "bool", title: "Enable device updating on connect", defaultValue: false)
     }
 }
 
@@ -210,6 +212,7 @@ def webSocketStatus(String status){
         state.wasExpectedClose = false
         sendEvent(name: "Connection", value: "Open")
 		sendEvent(name: "healthStatus", value: "online")
+		if(updateEnable) updateAllDevices()
     } 
     else {
         log.warn("WebSocket error, reconnecting.")
@@ -1211,4 +1214,295 @@ def deleteAllChildDevices() {
     getChildDevices().each {
           deleteChildDevice(it.deviceNetworkId)
        }
+}
+
+def updateAllDevices() {
+	getChildDevices().each {
+		def entity = it.getDeviceNetworkId().split("-")[1]
+		def header = [Authorization: "Bearer ${token}"]
+		def requestParams = [ uri: "http://${settings.ip}:${settings.port}/api/states/${entity}", headers:header, contentType: "application/json"]
+		asynchttpGet("refreshHanlder", requestParams)
+    }
+}
+
+
+def refreshHanlder(resp,data) {
+    if (logEnable) log.debug("parse(): ${resp.data}")
+    def response = null;
+    try {
+        def newState = new groovy.json.JsonSlurper().parseText(resp.data)
+        if (newState?.state?.toLowerCase() == "unknown") return
+        def offline = (newState?.state?.toLowerCase() == "unavailable") ? true : false
+        def origin = newState?.context?.user_id ? "digital" : "physical"
+		def newVals = []
+        def entity = newState?.entity_id        
+        def domain = entity?.tokenize(".")?.getAt(0)
+        def device_class = newState?.attributes?.device_class
+        def friendly = newState?.attributes?.friendly_name
+        newVals << newState?.state
+        def mapping = null       
+        if (logEnable) log.debug("parse: domain: ${domain}, device_class: ${device_class}, entity: ${entity}, newVals: ${newVals}, friendly: ${friendly}")
+        switch (domain)
+            {
+            case "fan":
+                def speed = newState?.attributes?.speed?.toLowerCase()
+                choices =  ["off","low","medium-low","medium","medium-high","high","auto"]
+                if (speed)
+                    {
+                    if (!(choices.contains(speed)))
+                        {
+                        if (logEnable) log.info("Invalid fan speed received - ${speed}")
+                        speed = null
+                        }
+                    }
+                def percentage = newState?.attributes?.percentage
+                if (percentage)
+                    {
+                    switch (percentage.toInteger())
+                        {
+                        case 0: speed = "off"; break
+                        case 1..30: speed = "low"; break
+                        case 31..50: speed = "medium-low"; break
+                        case 51..70: speed = "medium"; break
+                        case 71..90: speed = "medium-high"; break
+                        case 91..100: speed = "high"; break
+                        default: if (logEnable) log.info("Invalid fan percentage received - ${percentage}")
+                        }
+                    }
+                newVals += speed
+                newVals += percentage
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "cover":
+                def pos = newState?.attributes?.current_position?.toInteger()
+                newVals += pos
+                def tilt = newState?.attributes?.current_tilt_position?.toInteger()
+                newVals += tilt
+                switch (device_class)
+                   {
+                   case {it in ["blind","shutter","window"]}: device_class = "blind"; break
+                   case {it in ["curtain","shade"]}: device_class = "shade"; break
+                   case "garage": break
+                   default: device_class = "door"
+                   }
+                mapping = translateCovers(device_class, newVals, friendly, origin)
+                break
+            
+            case "event":
+                def eventType = newState?.attributes?.event_type
+                def eventList = []
+                eventList = newState?.attributes?.event_types
+                def button = eventList.indexOf(eventType) + 1
+                def nb = eventList.size()
+                eventList = newState?.attributes?.event_types?.indexed(1)
+                newVals += [button, eventType, eventList, nb]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "input_text":
+            case "text":
+            case "lock":
+            case "device_tracker":
+            case "valve":
+            case "switch":
+	  
+            case "input_boolean":
+            case "notify":
+            case "alarm_control_panel":
+			case "lawn_mower":
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "light":
+                def level = newState?.attributes?.brightness
+                if (level) level = Math.round((level.toInteger() * 100 / 255))
+                newVals += level
+                def hue = newState?.attributes?.hs_color?.getAt(0)
+                if (hue) hue = Math.round(hue.toInteger() * 100 / 360)
+                def sat = newState?.attributes?.hs_color?.getAt(1)
+                if (sat) sat = Math.round(sat.toInteger())
+                def ct = newState?.attributes?.color_temp_kelvin
+			   
+                effectsList = JsonOutput.toJson(newState?.attributes?.effect_list)
+                def effectName = newState?.attributes?.effect
+                def lightType = []
+                lightType = newState?.attributes?.supported_color_modes
+                if ((lightType.intersect(["hs", "rgb"])) && (lightType.contains("color_temp"))) lightType += "rgbw"
+                if (newState?.attributes?.effect_list) lightType = ["rgbwe"]
+                switch (lightType) {
+                    case {it.intersect(["rgbwe"])}:
+                        device_class = "rgbwe"
+                        newVals += ["RGB", hue, sat, ct, effectsList, effectName]
+                        break
+                    case {it.intersect(["rgbww", "rgbw"])}:
+                        device_class = "rgbw"
+                        newVals += ["RGB", hue, sat, ct]
+                        break
+                    case {it.intersect(["hs", "rgb"])}:
+                        device_class = "rgb"
+                        newVals += ["RGB", hue, sat]
+                        break
+                    case {it.intersect(["color_temp"])}:
+                        device_class = "ct"
+                        newVals += ["white", ct]
+                        break
+                    default:
+                        device_class = "dimmer"
+                    }
+                mapping = translateLight(device_class, newVals, friendly, origin)
+                break
+            
+            case "binary_sensor":
+                mapping = translateBinarySensors(device_class, newVals, friendly, origin)
+                break
+            
+            case "input_number":
+            case "number":
+                def minimum = newState?.attributes?.min
+                def maximum = newState?.attributes?.max
+                def step = newState?.attributes?.step
+                def unit = newState?.attributes?.unit_of_measurement
+                newVals += [unit, minimum, maximum, step]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "sensor":
+                def attributes = newState?.attributes
+                def unit = attributes?.unit_of_measurement
+                newVals += unit
+                if ((!device_class) && (unit in ["Bq/m³","pCi/L"])) {
+                    device_class = "radon" // if there is no device_class, we need to infer from the units
+                }
+                else if ((!device_class) && (attributes.containsKey("distance"))) {
+                    device_class = "occupancy"
+                    def distance = attributes.distance
+                    newVals = [newVals[0]] + distance
+                }
+                newVals += attributes
+                mapping = translateSensors(device_class, newVals, friendly, origin)
+                break
+            
+            case "climate":
+                def thermostat_mode = newState?.state
+                def current_temperature = newState?.attributes?.current_temperature
+                def maxHumidity = newState?.attributes?.max_humidity
+                def minHumidity = newState?.attributes?.min_humidity
+                def currentHumidity = newState?.attributes?.current_humidity
+                def targetHumidity = newState?.attributes?.humidity
+                def hvac_action = newState?.attributes?.hvac_action
+                def fan_mode = newState?.attributes?.fan_mode
+                def target_temperature = newState?.attributes?.temperature
+                def target_temp_high = newState?.attributes?.target_temp_high
+                def target_temp_low = newState?.attributes?.target_temp_low
+                def supportedPmodes = []
+                supportedPmodes = newState?.attributes?.preset_modes?.indexed(1)
+                def currentPreset = newState?.attributes?.preset_mode
+                def hvac_modes = newState?.attributes?.hvac_modes
+                if (!hvac_modes) hvac_modes = ["heat"]	    
+                def supportedTmodes = JsonOutput.toJson(hvac_modes)
+                def fan_modes = newState?.attributes?.fan_modes
+                if (!fan_modes) fan_modes = ["on"]
+                def supportedFmodes = JsonOutput.toJson(fan_modes)
+                newVals = [thermostat_mode, current_temperature, hvac_action, fan_mode, target_temperature, target_temp_high, target_temp_low, supportedTmodes, supportedFmodes, supportedPmodes, currentPreset, maxHumidity, minHumidity, currentHumidity, targetHumidity]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "scene":
+		    case "button":
+            case "input_button":
+                newVals = [1]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "humidifier":
+                humidifierMode = newState?.attributes?.mode
+                def supportedModes = []
+                supportedModes = newState?.attributes?.available_modes?.indexed(1)
+                def maxHumidity = newState?.attributes?.max_humidity
+                def minHumidity = newState?.attributes?.min_humidity
+                def currentHumidity = newState?.attributes?.current_humidity
+                def targetHumidity = newState?.attributes?.humidity
+                newVals += [humidifierMode, supportedModes, maxHumidity, minHumidity, currentHumidity, targetHumidity]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "vacuum":
+                def speed = newState?.attributes?.fan_speed
+                def fanSpeedList = []
+                fanSpeedList = newState?.attributes?.fan_speed_list
+                newVals += [speed, fanSpeedList]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+            
+            case "select":
+            case "input_select":
+                def options = []
+                options = newState?.attributes?.options?.indexed(1)
+                newVals += options
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+
+            case "siren":
+                def soundEffects = JsonOutput.toJson(newState?.attributes?.available_tones)
+                newVals += [soundEffects]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+
+            case "media_player":
+                def status = newVals[0] in ["playing", "paused"] ? newVals[0] : "stopped"
+                def volume = newState?.attributes?.volume_level
+                if (volume) volume = Math.round((volume * 100).toInteger())
+                def mute = newState?.attributes?.is_volume_muted
+                def mediaType = newState?.attributes?.media_content_type
+                def duration = newState?.attributes?.media_duration
+                def position = newState?.attributes?.media_position
+                def trackData = newState?.attributes?.media_content_id
+                def title = newState?.attributes?.media_title ?: '---'
+                def trackDescription = "Title: " + title
+                def artist = newState?.attributes?.media_artist ?: '---'
+                def album = newState?.attributes?.media_album_name ?: '---'                
+                def playlist = newState?.attributes?.media_playlist ?: '---'
+                def channel = newState?.attributes?.media_channel ?: '---'
+                def episode = newState?.attributes?.media_episode ?: '---'
+                def season = newState?.attributes?.media_season ?: '---'
+                def seriesTitle = newState?.attributes?.media_series_title ?: '---'
+                switch (mediaType)
+                    {
+                    case "music": trackDescription += ", Artist: " + artist + ", Album: " + album + ", Playlist: " + playlist; break
+                    case "episode": trackDescription += ", Serie: " + seriesTitle + ", Season: " + season + ", Episode: " + episode; break
+                    case "channel": trackDescription = "Channel: " + channel; break
+                    }
+                def mediaInputSource = newState?.attributes?.source
+                def sourceList = newState?.attributes?.source_list?.indexed(1)
+                def supportedInputs = JsonOutput.toJson(newState?.attributes?.source_list)
+                newVals += [status, mute, volume, mediaType, duration, position, trackData, trackDescription, mediaInputSource, supportedInputs, sourceList]
+                mapping = translateDevices(domain, newVals, friendly, origin)
+                break
+                
+            case "time":
+            case "date":
+            case "datetime":
+            case "input_datetime":
+                def time = newState?.attributes?.has_time
+                def date = newState?.attributes?.has_date                
+                newVals += [date, time]
+                mapping = translateDevices("input_datetime", newVals, friendly, origin)
+                break
+                
+            default:
+                if (logEnable) log.info("No mapping exists for domain: ${domain}, device_class: ${device_class}.  Please contact devs to have this added.")
+            }
+        if (mapping)
+            {
+            mapping.event.removeAll{ it.value == null }
+            def ch = getChildDevice("${device.id}-${entity}")
+			ch.parse(mapping.event)
+            }
+        return
+    }  
+    catch(e) {
+        log.error("Parsing error: ${e}")
+        return
+    }
 }
